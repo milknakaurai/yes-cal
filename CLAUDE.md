@@ -142,6 +142,10 @@ bash scripts/deploy.sh
   **ฟังก์ชัน sleep/recovery ของ WHOOP ยังไม่ได้ยืนยันกับ response จริง** (ต่างจาก workout ที่ยืนยันแล้ว)
   เข้าถึงฟิลด์แบบกันพังไว้ ถ้าชื่อไม่ตรงจะได้ null ไม่ใช่ error — ดูของจริงได้ที่
   `/api/device-peek?key=...&provider=whoop&kind=sleep` (และ `kind=recovery`)
+- **ให้บอทออกจากกลุ่ม/ห้องที่เลิกใช้แล้ว**: `/api/leave-group?key=<DASHBOARD_KEY>&chatId=<id>`
+  เรียก LINE `/{group|room}/{id}/leave` จริง แล้วลบแค่แถวใน `chat_targets` (เลิกทวง/เลิกขึ้นหน้าเว็บ)
+  **ไม่ลบ `workouts`/`meals`/`challenge_members`/`chat_people` ของกลุ่มนั้น** เก็บไว้เป็นประวัติ
+  เผื่ออยากดูย้อนหลัง — ถ้าเจ้าของอยากลบข้อมูลจริง ๆ ด้วยต้องสั่งแยกต่างหาก อย่าลบเองโดยไม่ถามก่อน
 - `docs/wearables.md` — สเปกการเชื่อม Whoop + Fitbit
   **Fitbit API เดิมตาย ก.ย. 2026** ต้องใช้ Google Health API v4 เท่านั้น
   **Google Health API อ่านข้อมูล Whoop ไม่ได้** — Whoop เข้า Health Connect ซึ่งเป็นที่เก็บบนเครื่อง ไม่มี cloud API

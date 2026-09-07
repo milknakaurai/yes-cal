@@ -1051,6 +1051,40 @@ check('device-peek ต้องมี DASHBOARD_KEY', peekNoAuth.status === 401)
 const peekBad = await api('/api/device-peek?key=dash&provider=มั่ว&kind=workout');
 check('provider มั่ว → ตอบ error ไม่ throw', !!peekBad.error);
 
+// ---- ให้บอทออกจากกลุ่มที่เลิกใช้แล้ว ----
+// ใช้กลุ่มแยกต่างหาก (ไม่ใช่ G1) กันไปกระทบเทสอื่น ๆ ที่ใช้ G1 ต่อทั้งไฟล์
+{
+  CURRENT_NAME = 'Nid';
+  await send(textEventIn('G_LEAVE', 'U_NID', 'ออกกำลังกาย'));
+  await send(textEventIn('G_LEAVE', 'U_NID', 'เข้าร่วม'));
+  geminiReply = { is_workout: true, activity: 'วิ่ง', duration_min: 20, kcal: 150, has_screen_data: false };
+  await send(textEventIn('G_LEAVE', 'U_NID', 'วิ่ง 3 กม.'));
+
+  const leaveNoAuth = await worker.fetch(new Request('https://x/api/leave-group?chatId=G_LEAVE'), env, ctx);
+  check('leave-group ต้องมี DASHBOARD_KEY', leaveNoAuth.status === 401);
+
+  const leaveNoId = await worker.fetch(new Request('https://x/api/leave-group?key=dash'), env, ctx);
+  check('ไม่ระบุ chatId → 400 ไม่ระเบิด', leaveNoId.status === 400);
+
+  check('กลุ่มยังอยู่ในระบบก่อนสั่งออก',
+    !!db.prepare(`SELECT 1 AS x FROM chat_targets WHERE id='G_LEAVE'`).get());
+  const left = await api('/api/leave-group?key=dash&chatId=G_LEAVE');
+  check('ออกจากกลุ่มสำเร็จ', left.ok === true && left.type === 'group');
+  check('ลบออกจาก chat_targets แล้ว (เลิกทวง/เลิกขึ้นหน้าเว็บ)',
+    !db.prepare(`SELECT 1 AS x FROM chat_targets WHERE id='G_LEAVE'`).get());
+  check('แต่ประวัติเช็คอินเก่ายังอยู่ ไม่ได้ลบทิ้ง',
+    db.prepare(`SELECT COUNT(*) AS n FROM workouts WHERE chat_id='G_LEAVE'`).get().n > 0);
+  check('สมาชิกชาเลนจ์เดิมก็ยังอยู่ในตาราง',
+    db.prepare(`SELECT COUNT(*) AS n FROM challenge_members WHERE chat_id='G_LEAVE'`).get().n > 0);
+
+  // ออกจากแชทส่วนตัว (type='user') ไม่ควรทำได้ — ไม่ใช่กลุ่ม/ห้อง
+  const leaveUser = await worker.fetch(new Request('https://x/api/leave-group?key=dash&chatId=U_DM'), env, ctx);
+  const leaveUserBody = await leaveUser.json();
+  check('ออกจากแชทส่วนตัวทำไม่ได้ (ไม่ใช่กลุ่ม)', leaveUser.status === 400 && !!leaveUserBody.error);
+  check('แชทส่วนตัวไม่ถูกลบออกจาก chat_targets',
+    !!db.prepare(`SELECT 1 AS x FROM chat_targets WHERE id='U_DM'`).get());
+}
+
 const health = await api('/api/health?key=dash');
 console.log('  wearables ใน /api/health:', JSON.stringify(health.wearables));
 check('/api/health บอกว่าตั้งค่าครบแล้ว', health.wearables.whoop.ready && health.wearables.google.ready);

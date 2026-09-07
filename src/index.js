@@ -1766,6 +1766,28 @@ async function handleApi(url, request, env) {
 
   // ดูข้อมูลดิบจากนาฬิกา ไว้ใช้ตอนแมปฟิลด์ให้ตรงกับของจริง
   //   /api/device-peek?key=...&provider=whoop&kind=workout
+  // ให้บอทออกจากกลุ่ม/ห้องที่ไม่ได้ใช้แล้ว — ของเจ้าของเท่านั้น (ต้องมี DASHBOARD_KEY เหมือน endpoint อื่น)
+  // ลบแค่ chat_targets (หยุด cron ทวง/หยุดขึ้นหน้าเว็บ) แต่คงประวัติ workouts/meals/chat_people ไว้
+  // เผื่ออยากดูย้อนหลังทีหลัง ไม่ได้ลบทิ้งถาวร
+  if (url.pathname === "/api/leave-group") {
+    const chatId = (url.searchParams.get("chatId") || "").trim();
+    if (!chatId) return jsonResponse({ error: "missing chatId" }, 400);
+    const target = await env.DB.prepare(`SELECT type FROM chat_targets WHERE id = ?`).bind(chatId).first();
+    const type = target?.type || url.searchParams.get("type") || "group";
+    if (type === "user") {
+      return jsonResponse({ error: "ออกจากแชทส่วนตัวไม่ได้ครับ (ไม่ใช่กลุ่ม/ห้อง)" }, 400);
+    }
+    const res = await fetch(`${LINE_API}/${type}/${chatId}/leave`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sec(env, "LINE_CHANNEL_ACCESS_TOKEN")}` },
+    });
+    if (!res.ok) {
+      return jsonResponse({ ok: false, status: res.status, error: (await res.text()).slice(0, 300) }, 502);
+    }
+    await env.DB.prepare(`DELETE FROM chat_targets WHERE id = ?`).bind(chatId).run();
+    return jsonResponse({ ok: true, left: chatId, type });
+  }
+
   if (url.pathname === "/api/device-peek") {
     return jsonResponse(await W.peekRaw(
       env,
