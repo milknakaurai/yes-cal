@@ -1020,18 +1020,19 @@ check('"วันนี้" โหมดแคลอรี่ตอบสรุ�
 check('ได้สรุปแบบเดียวกับคำสั่ง "สรุป"',
   calToday[0] === (await send(dmEvent('U_DM', 'สรุป')))[0]);
 
-// ข้อความหลังซิงก์ต้องไม่ชี้ให้พิมพ์ "วันนี้" ในกลุ่มที่ไม่ใช่โหมดชาเลนจ์
+// หลังรวมสองโหมดแล้ว ข้อความหลังซิงก์ต้องเหมือนกันทุกห้อง ไม่ง้อว่าห้องนั้นเคยเป็นโหมดไหน
 {
   db.prepare(`DELETE FROM workouts WHERE line_user_id='U_PEACH'`).run();
   clearSyncCooldown('U_PEACH');
   const inCal = await send(dmEvent('U_PEACH', 'ซิงก์'));
-  show('Peach สั่ง "ซิงก์" จากแชทโหมดแคลอรี่', inCal);
-  check('บอกว่ารายการไปลงกลุ่มชาเลนจ์', inCal[0].includes('กลุ่มชาเลนจ์ของคุณ'));
+  show('Peach สั่ง "ซิงก์" จากแชทส่วนตัว (เดิมเป็นโหมดแคลอรี่)', inCal);
+  check('บอกให้พิมพ์ "วันนี้" หรือ "สรุป" ดูผลแบบเดียวกันทุกห้อง',
+    inCal[0].includes('พิมพ์ "วันนี้" หรือ "สรุป" เพื่อดูผล'));
   db.prepare(`DELETE FROM workouts WHERE line_user_id='U_PEACH'`).run();
   clearSyncCooldown('U_PEACH');
   const inChal = await send(textEvent('U_PEACH', 'ซิงก์'));
-  check('ในกลุ่มชาเลนจ์ยังบอกให้พิมพ์ "วันนี้" ตรงนั้น',
-    inChal[0].includes('พิมพ์ "วันนี้" เพื่อดูผล'));
+  check('ในกลุ่มชาเลนจ์ก็ได้ข้อความเดียวกัน',
+    inChal[0].includes('พิมพ์ "วันนี้" หรือ "สรุป" เพื่อดูผล'));
 }
 
 const sleepApi = await api('/api/sleep?key=dash');

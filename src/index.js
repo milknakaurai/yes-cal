@@ -68,13 +68,20 @@ export default {
     // แยกตาม cron ให้ชัด — เดิมใช้ ternary แล้ว cron ใหม่ทุกตัวจะไปโผล่เป็นการทวงกลุ่ม
     const JOBS = {
       "0 14 * * *": pushNightlySummary,      // 21:00 ไทย — สรุปแคลอรี่ (ปิดอยู่)
-      "0 15 * * *": pushChallengeReminder,   // 22:00 ไทย — ทวงกลุ่มชาเลนจ์
+      // 20:00 ไทย — ทวง MCL FOOD โดยเฉพาะ (เจ้าของขอเวลาต่างจากกลุ่มชาเลนจ์อื่นหลังรวมสองโหมด)
+      "0 13 * * *": (e) => pushChallengeReminder(e, { onlyChatIds: [MCL_FOOD_CHAT_ID] }),
+      // 22:00 ไทย — ทวงห้องชาเลนจ์อื่น ๆ ทั้งหมด ยกเว้น MCL FOOD (มีเวลาเป็นของตัวเองแล้วด้านบน)
+      "0 15 * * *": (e) => pushChallengeReminder(e, { excludeChatIds: [MCL_FOOD_CHAT_ID] }),
       "0 */3 * * *": syncWearableCheckins,   // ทุก 3 ชม. — ดึงการออกกำลังกายจากนาฬิกา
     };
     const job = JOBS[event.cron] || syncWearableCheckins;
     ctx.waitUntil(job(env));
   },
 };
+
+// chat_id ของกลุ่ม MCL FOOD — กลุ่มหลักของ Milk+Charlie หลังรวมสองโหมด (แคล+ออกกำลังกาย) เป็นทางเดียว
+// ฮาร์ดโค้ดไว้ตรง ๆ เพราะมีอยู่กลุ่มเดียวที่ต้องการเวลาทวงต่างจากกลุ่มชาเลนจ์อื่น ไม่คุ้มทำกลไกทั่วไป
+const MCL_FOOD_CHAT_ID = "Ca72ed7ba5b092092c6b0c1529e3a53cb";
 
 // ---------------------------------------------------------------- webhook
 
@@ -165,32 +172,19 @@ async function handleEvent(event, env) {
 
   const chatId = event.source.groupId || event.source.roomId || userId;
   const text = event.message.type === "text" ? event.message.text.trim() : "";
-  const mode = await getChatMode(env, chatId);
   await rememberPerson(env, chatId, userId, event.source);
 
-  // คำสั่งเชื่อมนาฬิกาใช้ได้ทั้งสองโหมด เช็คก่อนแยกทาง
+  // คำสั่งเชื่อมนาฬิกาใช้ได้เสมอ เช็คก่อนเข้าทางบันทึกอาหาร/ออกกำลังกาย
   const wearable = await handleWearableCommand(env, event, userId, chatId, text);
   if (wearable.handled) return wearable.promise;
 
-  // สลับกลุ่มนี้เข้าโหมดชาเลนจ์ — เฉพาะในกลุ่ม และเฉพาะตอนที่ยังไม่ได้อยู่โหมดนี้
-  // (กันคนพิมพ์คำว่า "ออกกำลังกาย" ลอย ๆ ในกลุ่มชาเลนจ์แล้วเจอข้อความต้อนรับซ้ำ
-  //  ในโหมดชาเลนจ์คำนี้จะถูกอ่านเป็นการรายงานว่าออกกำลังกายมาแทน)
-  if (mode !== "challenge" && event.source.type !== "user" && /^(ออกกำลังกาย|โหมดชาเลนจ์)$/.test(text)) {
-    await env.DB.prepare("UPDATE chat_targets SET mode = 'challenge' WHERE id = ?").bind(chatId).run();
-    return lineReply(env, event.replyToken, challengeWelcomeText());
-  }
-
-  if (mode === "challenge") {
-    if (event.message.type === "image") return handleChallengeImage(env, event, chatId, userId);
-    if (event.message.type === "text") return handleChallengeText(env, event, chatId, userId, text);
-    return;
-  }
-
+  // รวมสองโหมดเดิม (แคลอรี่/ชาเลนจ์) เป็นทางเดียว — ทุกห้องแท็กได้ทั้งอาหารและออกกำลังกาย
+  // (เจ้าของขอรวมหลังเหลือผู้ใช้แค่ Milk กับ Charlie — ไม่ต้องสลับโหมดอีกต่อไป)
   if (event.message.type === "image") {
-    return handleImageMessage(event, env, userId);
+    return handleUnifiedImage(event, env, userId, chatId);
   }
   if (event.message.type === "text") {
-    return handleTextMessage(event, env, userId, chatId);
+    return handleUnifiedText(event, env, userId, chatId, text);
   }
 }
 
@@ -213,8 +207,9 @@ async function rememberChatTarget(env, source) {
 
 // ---------------------------------------------------------------- text commands
 
-async function handleTextMessage(event, env, userId, chatId) {
-  const text = event.message.text.trim();
+// รวมโหมดแคลอรี่ + โหมดชาเลนจ์เดิมเป็นทางเดียว — ทุกห้องแท็กได้ทั้งอาหารและออกกำลังกาย
+// (เจ้าของขอรวมหลังเหลือผู้ใช้แค่ Milk กับ Charlie 2 คน ไม่ต้องพิมพ์ "ออกกำลังกาย" สลับโหมดอีกต่อไป)
+async function handleUnifiedText(event, env, userId, chatId, text) {
   const user = await getOrCreateUser(env, userId, event.source);
 
   // อยู่ระหว่าง flow ตั้งเป้า → ข้อความถัดไปคือคำตอบ
@@ -229,29 +224,104 @@ async function handleTextMessage(event, env, userId, chatId) {
   }
 
   if (/^(ตั้งเป้า|ตั้งเป้าหมาย)$/.test(text)) return startSetup(env, event, user);
-  if (/^(ช่วยเหลือ|คำสั่ง|help)$/i.test(text)) return lineReply(env, event.replyToken, helpText());
+  if (/^(ช่วยเหลือ|คำสั่ง|help)$/i.test(text)) return lineReply(env, event.replyToken, unifiedHelpText());
   if (/^เป้าหมาย$/.test(text)) return replyGoal(env, event, user);
   const proteinGoalMatch = text.match(/^เป้าโปรตีน\s*(\d+)?\s*(?:g|กรัม)?$/i);
   if (proteinGoalMatch) return setProteinTarget(env, event, user, parseInt(proteinGoalMatch[1] || "0", 10));
   const suggest = text.match(/^(?:กินอะไรดี|กินไรดี|กินอะไรดีวันนี้|กินไรดีวันนี้|แนะนำเมนู|แนะนำอาหาร|เมนูแนะนำ)(?:\s+(.*))?$/);
   if (suggest) return replySuggestion(env, event, user, (suggest[1] || "").trim());
-  if (/^(สรุป|วันนี้)$/.test(text)) return replyTodaySummary(env, event, chatId);
+
+  // "สรุป"/"วันนี้" ชนกันระหว่างสองโหมดเดิม (สรุปอาหาร vs เช็คว่าใครยังไม่ออก) — เจ้าของเลือกรวมเป็นสรุปเดียว
+  if (/^(สรุป|วันนี้)$/.test(text)) return replyCombinedSummary(env, event, chatId);
   if (/^(สัปดาห์|รายสัปดาห์)$/.test(text)) return replyWeekSummary(env, event, chatId);
-  if (/^(ลบล่าสุด|ลบ)$/.test(text)) return deleteLastMeal(env, event, user);
+
+  // คำสั่งฝั่งชาเลนจ์เดิม — คำเฉพาะ ไม่ชนกับฝั่งอาหาร
+  if (/^(เข้าร่วม|สมัคร|join)$/i.test(text)) return joinChallenge(env, event, chatId, userId);
+  if (/^(ออกจากชาเลนจ์|ขอออก|leave)$/i.test(text)) return leaveChallenge(env, event, chatId, userId);
+  if (/^(ใครยังไม่ออก|ใครยังไม่|เช็คชื่อ)$/.test(text)) return replyChallengeToday(env, event, chatId);
+  if (/^(เตือน|ทวง|แท็ก)$/.test(text)) return replyNudge(env, event, chatId);
+  if (/^(สมาชิก|รายชื่อ|ใครอยู่บ้าง)$/.test(text)) return replyMembers(env, event, chatId);
+  if (/^(เว็บ|ลิงก์|ลิงค์|ลิ้งค์|link|dashboard)$/i.test(text)) return replyDashboardLink(env, event, chatId);
+  if (/^(ลิงก์ใหม่|ลิงค์ใหม่|เปลี่ยนลิงก์|เปลี่ยนลิงค์)$/.test(text)) return replyDashboardLink(env, event, chatId, true);
+  if (/^(ย้ายกลับ|เลิกย้าย|ยกเลิกการย้าย|undo)$/i.test(text)) return replyUndoMove(env, event, chatId);
+  // เดิม "สรุป" เป็นชื่อเล่นของอันดับด้วย — ตัดออกแล้วเพราะชนกับสรุปรวมด้านบน เหลือแค่ "อันดับ"/"ตาราง"
+  if (/^(อันดับ|ตาราง|leaderboard)$/i.test(text)) return replyLeaderboard(env, event, chatId);
+
+  // "ลบ" ชนกันเหมือนกัน (ลบมื้ออาหารล่าสุด vs ลบการออกกำลังกายล่าสุด)
+  // ไม่ระบุอะไรเพิ่ม → ลบอันที่บันทึกล่าสุดจริง ๆ (เทียบเวลา) · ระบุหมายเลข/reply/แท็กชื่อคนอื่น
+  // = เจาะจงอยากลบการออกกำลังกาย (ของเดิมที่รองรับหลายรายการ/หลายคนต่อวันอยู่แล้ว)
+  const mentioneesForDelete = event.message?.mention?.mentionees || [];
+  const bareForDelete = stripMentions(text, mentioneesForDelete);
+  const delMatch = bareForDelete.match(/^(?:ลบ|ลบล่าสุด|ยกเลิก)\s*(\d+)?$/);
+  if (delMatch) {
+    const quotedMessageId = event.message?.quotedMessageId || event.message?.quotedMessage?.id || null;
+    const mentionedIds = mentioneesForDelete.map((m) => m.userId).filter(Boolean);
+    if (delMatch[1] || quotedMessageId || mentionedIds.length) {
+      return deleteWorkout(env, event, chatId, userId, {
+        index: delMatch[1] ? parseInt(delMatch[1], 10) : null,
+        quotedMessageId,
+        mentionedIds,
+      });
+    }
+    return deleteLastEntry(env, event, user, chatId);
+  }
+
+  // คำว่า "ออกกำลังกาย" เฉย ๆ กำกวมเกินไป ยังเช็คอินไม่ได้ (เช็คบนข้อความดิบ เหมือนโหมดชาเลนจ์เดิม)
+  if (isVagueWorkoutWord(text)) {
+    return lineReply(env, event.replyToken,
+      "บอกด้วยว่าทำอะไรมาครับ 💪 คำว่า \"ออกกำลังกาย\" เฉย ๆ ยังเช็คอินไม่ได้\n\n" +
+      "ส่งรูปหน้าจอนาฬิกา/แอป หรือพิมพ์ให้มีจำนวน เช่น\n" +
+      "  \"วิ่ง 5 กม.\"  \"เล่นเวท 1 ชม.\"  \"วิดพื้น 50 ครั้ง\"\n\n" +
+      "ยังไม่ได้สมัคร? พิมพ์ \"เข้าร่วม\"");
+  }
+
   if (/^(ล้างวันนี้|รีเซ็ตวันนี้|เริ่มใหม่วันนี้|ล้าง|รีเซ็ต|reset)$/i.test(text)) return clearToday(env, event, user);
 
   const weightMatch = text.match(/^(?:น้ำหนัก|นน\.?)\s*([\d.]+)\s*(?:กก|kg)?\.?$/i);
   if (weightMatch) return logWeight(env, event, user, parseFloat(weightMatch[1]));
 
-  // ถูกแท็กบอทมาด้วย → ตัดคำแท็กออก แล้วให้แก้มื้อเก่าได้แม้เกินหน้าต่าง 15 นาทีปกติ
-  // (เจ้าของขอไว้: "เกิน 15 นาที ถ้า mention หามัน ให้มันแก้ได้ที")
+  // ตัดคำแท็ก @ชื่อ ทั้งหมดออก (ทั้งแท็กบอทและแท็กเพื่อน) ไว้ใช้ทั้งทางอาหารและออกกำลังกาย
   const mentionees = event.message?.mention?.mentionees || [];
   const botId = await getBotUserId(env);
-  const mentioned = !!botId && mentionees.some((m) => m.userId === botId);
-  const bare = mentioned ? stripMentions(text, mentionees) : text;
+  const mentioned = mentionees.some((m) => m.userId === botId);
+  const bare = stripMentions(text, mentionees);
 
-  // ไม่ใช่คำสั่ง → ให้ Gemini ดูว่าเป็นการบอกว่ากินอะไรไหม
-  return maybeLogFoodFromText(env, event, user, bare, mentioned);
+  // "อันนี้คือเมื่อวาน" ลอย ๆ = ขอย้ายรายการออกกำลังกายล่าสุดย้อนหลัง (ของเดิม เฉพาะออกกำลังกาย)
+  const back = parseBackdate(bare);
+  if (isBackdateOnly(bare)) {
+    return moveLastWorkoutBack(env, event, chatId, userId, {
+      days: back.days,
+      quotedMessageId: event.message?.quotedMessageId || event.message?.quotedMessage?.id || null,
+      mentionedIds: mentionees.map((m) => m.userId).filter(Boolean),
+    });
+  }
+
+  const someoneElse = mentionees.map((m) => m.userId).find((u) => u && u !== botId && u !== userId);
+  const dateOverride = back.days && looksLikeWorkout(back.rest) ? bkkDateOffset(-back.days) : null;
+
+  // ถามว่าเช็คอินออกกำลังกายอะไรไว้ ต้องมาก่อนทางบันทึกทุกทาง ไม่งั้นคำถามจะถูกอ่านเป็นการรายงาน
+  // (ต้องเช็คก่อนด่าน "แท็กชื่อเพื่อน = บันทึกแทน" ด้วย ไม่งั้น "@Erk เมื่อวานออกอะไรบ้าง" จะถูกอ่าน
+  // เป็นการบอกว่า Erk ออกกำลังกายชื่อ "อะไรบ้าง" แล้วไปบันทึกแทนให้ผิด ๆ)
+  if (isHistoryQuestion(bare)) {
+    return replyWorkoutHistory(env, event, chatId, someoneElse || userId, back.days, userId);
+  }
+
+  // แท็กชื่อเพื่อนพร้อมเล่าว่าเขาออกกำลังกายอะไรมา = บันทึกแทนให้ (ของเดิม เฉพาะออกกำลังกาย)
+  if (someoneElse && back.rest.length <= 120 && !isVagueWorkoutWord(back.rest) && looksLikeWorkout(back.rest)) {
+    return logForMember(env, event, chatId, userId, someoneElse, back.rest, dateOverride);
+  }
+
+  // ถูกแท็กบอทมาตรง ๆ ต้องตอบเสมอ (ลองรูปที่ reply มา แล้วลองทางออกกำลังกาย แล้วค่อยทางอาหาร)
+  if (mentioned) {
+    return replyWhenTaggedUnified(env, event, chatId, userId, user, bare);
+  }
+
+  // เก็บข้อความนี้ไว้ชั่วคราว เผื่อพิมพ์รายละเอียดแยกเป็นหลายท่อนแล้วมาแท็กบอทปิดท้ายทีหลัง
+  await rememberScratch(env, chatId, userId, bare);
+
+  // ไม่ใช่คำสั่งและไม่ได้แท็ก → ลองทางอาหารก่อน แล้วค่อยทางออกกำลังกาย แล้วค่อยลองแก้มื้อเก่า
+  // (dateOverride มาจากคำบอกวันที่พ่วงรายละเอียดมาด้วย เช่น "3 วันที่แล้ว ตีกอล์ฟ 2 ถาด")
+  return maybeLogFoodOrWorkout(env, event, user, chatId, bare, false, dateOverride);
 }
 
 function greetingText() {
@@ -261,34 +331,47 @@ function greetingText() {
     "เริ่มจากพิมพ์ \"ตั้งเป้า\" เพื่อคำนวณแคลอรี่เป้าหมายของแต่ละคนก่อนนะครับ (พิมพ์ได้ทั้งสองคนเลย)",
     "",
     "จากนั้นกินอะไรก็พิมพ์บอกได้เลย เช่น \"ข้าวมันไก่ 1 จาน\" หรือส่งรูปอาหารมาก็ได้ 📸",
+    "💪 ออกกำลังกายก็พิมพ์บอกหรือส่งรูปหน้าจอสรุปผลได้เหมือนกัน เช่น \"วิ่ง 5 กม.\"",
     "",
-    "💪 ถ้าเป็นกลุ่มชาเลนจ์ออกกำลังกาย พิมพ์ \"ออกกำลังกาย\" เพื่อสลับโหมด",
     "พิมพ์ \"คำสั่ง\" เพื่อดูวิธีใช้ทั้งหมด",
   ].join("\n");
 }
 
-function helpText() {
+// รวม help ของสองโหมดเดิมเข้าด้วยกัน (เดิมแยก helpText()/challengeHelpText() คนละโหมด)
+function unifiedHelpText() {
   return [
     "วิธีใช้ Yes Cal 📖",
     "",
-    "🍽️ บันทึกอาหาร — พิมพ์สิ่งที่กิน เช่น",
-    "  \"ข้าวมันไก่ 1 จาน\"  \"ชาเย็นแก้วใหญ่\"",
-    "  หรือส่งรูปอาหารมาเลย",
+    "🍽️ บันทึกอาหาร — พิมพ์สิ่งที่กิน เช่น \"ข้าวมันไก่ 1 จาน\" หรือส่งรูปอาหารมาเลย",
+    "💪 บันทึกออกกำลังกาย — พิมพ์บอก เช่น \"วิ่ง 5 กม.\" \"เล่นเวท 1 ชม.\" หรือส่งรูปหน้าจอสรุปผล",
+    "⌚ เชื่อมนาฬิกา — ต่อ WHOOP หรือ Fitbit แล้วบอทเช็คอินออกกำลังกายให้เอง ไม่ต้องส่งรูป",
     "",
     "🎯 ตั้งเป้า — คำนวณแคลเป้าหมายรายวัน",
     "💪 เป้าโปรตีน 140 — ตั้งเป้าโปรตีนเอง (ปกติคำนวณให้จากน้ำหนัก)",
     "⚖️ น้ำหนัก 65.5 — บันทึกน้ำหนักวันนี้",
     "😴 นอน — สรุปการนอนกับ recovery จากนาฬิกา",
-    "⌚ เชื่อมนาฬิกา — ต่อ WHOOP หรือ Fitbit เข้ากับบอท",
     "🍜 กินอะไรดี — แนะนำเมนูให้พอดีกับที่เหลือของวันนี้",
     "     ใส่เงื่อนไขต่อท้ายได้ เช่น \"กินอะไรดี ร้านตามสั่ง\"",
-    "📊 สรุป / วันนี้ — ยอดวันนี้ของทั้งคู่",
-    "📅 สัปดาห์ — ย้อนหลัง 7 วัน",
-    "🗑️ ลบล่าสุด — ลบรายการอาหารล่าสุดของวันนี้",
+    "",
+    "📊 สรุป / วันนี้ — ยอดอาหารวันนี้ + ใครออกกำลังกายแล้วบ้าง",
+    "📅 สัปดาห์ — ยอดอาหารย้อนหลัง 7 วัน",
+    "🏆 อันดับ — ตารางออกกำลังกาย 7 วันล่าสุด",
+    "🗑️ ลบ — ลบรายการล่าสุด (อาหารหรือออกกำลังกาย แล้วแต่อันไหนเพิ่งบันทึกกว่า)",
+    "   ระบุหมายเลข/แท็กชื่อ/reply ที่รูป — ลบรายการออกกำลังกายที่เจาะจงได้",
     "🧹 ล้างวันนี้ — ลบรายการอาหารวันนี้ทั้งหมด (เฉพาะของตัวเอง)",
     "🎯 เป้าหมาย — ดูเป้าที่ตั้งไว้",
     "",
-    "อยากดูยอดเมื่อไหร่พิมพ์ \"สรุป\" ได้เลยครับ 🌙",
+    "เข้าร่วม / ออกจากชาเลนจ์ — สมัคร/ถอนตัวจากการติดตามออกกำลังกาย",
+    "เมื่อวานออกกำลังอะไร — ดูว่าวันนั้นเช็คอินอะไรไว้บ้าง (แท็กชื่อเพื่อนถามของเขาได้)",
+    "ลบ 1 / แท็กชื่อ + ลบ — ลบรายการออกกำลังกายที่เจาะจงของตัวเองหรือเพื่อน",
+    "เมื่อวาน / วานซืน / 3 วันที่แล้ว — ย้ายรายการออกกำลังกายไปเป็นของวันนั้น",
+    "ย้ายกลับ — กู้คืนการย้ายวันที่ครั้งล่าสุด",
+    "@ชื่อเพื่อน + เล่าว่าเขาออกอะไร — บันทึกแทนเพื่อนได้",
+    "เตือน — แท็กชื่อคนที่ยังไม่ออกวันนี้",
+    "เว็บ / ลิงก์ใหม่ — ลิงก์หน้าสถิติของห้องนี้",
+    "ซิงก์ — ดึงข้อมูลจากนาฬิกามาเช็คอินทันที ไม่ต้องรอรอบถัดไป",
+    "",
+    "ทุกวันบอทจะเตือนคนที่ยังไม่ออกกำลังกายให้เองครับ ⏰",
   ].join("\n");
 }
 
@@ -434,23 +517,41 @@ async function setProteinTarget(env, event, user, grams) {
 
 // ---------------------------------------------------------------- food logging
 
-async function maybeLogFoodFromText(env, event, user, text, mentioned = false) {
-  // กันข้อความคุยเล่นยาว ๆ ไม่ต้องเสียโควตา Gemini
-  if (text.length > 200) return;
-
-  const result = await geminiEstimate(env, [{ text: foodPromptForText(text) }]);
-  if (result?.__quota) return lineReply(env, event.replyToken, quotaText());
-  if (result === null) {
-    // ต่อ Gemini ไม่ได้ — บอกตรง ๆ ดีกว่าเงียบ
-    return lineReply(env, event.replyToken, "ขอโทษครับ ตอนนี้ต่อระบบประเมินแคลไม่ได้ ลองอีกครั้งนะครับ 🙏");
+// ไม่ใช่คำสั่ง → ลองทางอาหารก่อน แล้วค่อยทางออกกำลังกาย (ถ้าดูเหมือนออกกำลังกาย) แล้วค่อยลองแก้มื้อเก่า
+// รวมมาจาก maybeLogFoodFromText เดิม + logWorkoutFromText เดิม ตอนรวมสองโหมดเป็นทางเดียว
+async function maybeLogFoodOrWorkout(env, event, user, chatId, text, mentioned = false, dateOverride = null) {
+  // มีคำบอกวันย้อนหลังพ่วงมาด้วยแล้ว (เช่น "3 วันที่แล้ว ตีกอล์ฟ 2 ถาด") = ตั้งใจเช็คอินออกกำลังกายแน่ ๆ
+  // ข้ามทางอาหารไปเลย กันเปลืองโควตาและกันกรณี Gemini เผลอตีความเป็นอาหารผิด ๆ
+  if (!dateOverride && text.length <= 200) {
+    const result = await geminiEstimate(env, [{ text: foodPromptForText(text) }]);
+    if (result?.__quota) return lineReply(env, event.replyToken, quotaText());
+    if (result === null) {
+      // ต่อ Gemini ไม่ได้ — บอกตรง ๆ ดีกว่าเงียบ
+      return lineReply(env, event.replyToken, "ขอโทษครับ ตอนนี้ต่อระบบประเมินแคลไม่ได้ ลองอีกครั้งนะครับ 🙏");
+    }
+    if (result.is_food && result.items?.length) {
+      return saveMealsAndReply(env, event, user, result, "text");
+    }
   }
-  if (!result.is_food || !result.items?.length) {
-    // อาจไม่ใช่รายการอาหารใหม่ แต่เป็นรายละเอียดเพิ่มเติมของมื้อที่เพิ่งบันทึกไป
-    // (เจอจริง: บันทึก "น้ำข้าวโพด" แล้วพิมพ์ต่อว่า "ไม่ใส่น้ำตาล" — เดิมบอทเงียบใส่)
-    return tryCorrectRecentMeal(env, event, user, text, mentioned);
+
+  // ไม่ใช่อาหารรายการใหม่ แต่ดูเหมือนออกกำลังกาย (มีคำใบ้ + ไม่ยาวเกินไป) → ลองทางนั้นก่อนไปเดาว่าเป็นการแก้มื้อ
+  if (text.length <= 120 && looksLikeWorkout(text)) {
+    const workout = await geminiWorkout(env, [{ text: workoutTextPrompt(text) }]);
+    if (workout?.__quota) return lineReply(env, event.replyToken, quotaText());
+    if (workout?.is_workout) {
+      const hasAmount = /\d/.test(parseBackdate(text).rest) || workout.duration_min > 0 || workout.kcal > 0;
+      if (!hasAmount) {
+        const name = await fetchDisplayName(env, event.source);
+        return lineReply(env, event.replyToken,
+          J.pick(J.NEED_DETAIL)(name, String(workout.activity || "ออกกำลังกาย").slice(0, 30)));
+      }
+      return saveWorkoutAndReply(env, event, chatId, user.line_user_id, workout, "text", dateOverride);
+    }
   }
 
-  return saveMealsAndReply(env, event, user, result, "text");
+  // ไม่ใช่ทั้งอาหารและออกกำลังกาย — อาจเป็นรายละเอียดเพิ่มเติมของมื้อที่เพิ่งบันทึกไป
+  // (เจอจริง: บันทึก "น้ำข้าวโพด" แล้วพิมพ์ต่อว่า "ไม่ใส่น้ำตาล" — เดิมบอทเงียบใส่)
+  return tryCorrectRecentMeal(env, event, user, text, mentioned);
 }
 
 // มื้อล่าสุดของคนนี้ ถ้าเพิ่งบันทึกไปไม่นาน — ใช้เป็นเป้าหมายตอนพิมพ์แก้ไขตามมาทีหลัง
@@ -518,22 +619,39 @@ async function tryCorrectRecentMeal(env, event, user, text, mentioned = false) {
   return lineReply(env, event.replyToken, lines.join("\n"));
 }
 
-async function handleImageMessage(event, env, userId) {
+// รวม handleImageMessage (อาหาร) + handleChallengeImage (ออกกำลังกาย) เดิมเป็นทางเดียว
+// ลองทางอาหารก่อน ไม่ใช่ค่อยลองทางออกกำลังกาย — มีแค่ 2 คนใช้งานแล้ว เลยตอบทุกรูปเสมอ
+// (ของเดิมโหมดชาเลนจ์เงียบใส่รูปที่ไม่ใช่ เพราะกันกลุ่มใหญ่คุยกันเยอะ ตอนนี้ไม่จำเป็นแล้ว)
+async function handleUnifiedImage(event, env, userId, chatId) {
   const user = await getOrCreateUser(env, userId, event.source);
-
   const { mime, b64 } = await fetchLineImage(env, event.message.id);
 
-  const result = await geminiEstimate(env, [
+  const foodResult = await geminiEstimate(env, [
     { inline_data: { mime_type: mime, data: b64 } },
     { text: foodPromptForImage() },
   ]);
-
-  if (result?.__quota) return lineReply(env, event.replyToken, quotaText());
-  if (!result || !result.is_food || !result.items?.length) {
-    return lineReply(env, event.replyToken,
-      `ดูจากรูปแล้วไม่แน่ใจว่าเป็นอาหารครับ 🤔 ${result?.note ? "(" + result.note + ")" : ""}\nลองพิมพ์ชื่อเมนูบอกผมแทนได้นะ`);
+  if (foodResult?.__quota) return lineReply(env, event.replyToken, quotaText());
+  if (foodResult?.is_food && foodResult.items?.length) {
+    return saveMealsAndReply(env, event, user, foodResult, "image");
   }
-  return saveMealsAndReply(env, event, user, result, "image");
+
+  const workout = await geminiWorkout(env, [
+    { inline_data: { mime_type: mime, data: b64 } },
+    { text: WORKOUT_IMAGE_PROMPT },
+  ]);
+  if (workout?.__quota) return lineReply(env, event.replyToken, quotaText());
+  if (workout?.is_workout) {
+    // รูปบรรยากาศ (ยิม รองเท้า เซลฟี่) ไม่นับเป็นหลักฐาน — ต้องมีหน้าจอที่อ่านตัวเลขได้
+    const readable = workout.has_screen_data || workout.duration_min > 0 || workout.kcal > 0;
+    if (readable) return saveWorkoutAndReply(env, event, chatId, userId, workout, "image");
+    const name = await fetchDisplayName(env, event.source);
+    const seen = workout.activity ? `\n\n(ผมเห็นว่าเป็นรูปเกี่ยวกับ "${String(workout.activity).slice(0, 30)}" แต่อ่านตัวเลขไม่ออก)` : "";
+    return lineReply(env, event.replyToken, J.pick(J.NEED_PROOF)(name) + seen);
+  }
+
+  return lineReply(env, event.replyToken,
+    `ดูจากรูปแล้วไม่แน่ใจว่าเป็นอาหารหรือการออกกำลังกายครับ 🤔 ${foodResult?.note ? "(" + foodResult.note + ")" : ""}\n` +
+    "ลองพิมพ์บอกผมแทนได้นะ");
 }
 
 async function saveMealsAndReply(env, event, user, result, source) {
@@ -741,6 +859,33 @@ async function deleteLastMeal(env, event, user) {
     `ลบ "${last.name}" (${fmtNum(last.kcal)} kcal) แล้วครับ 🗑️\n${statusLine(user, totals)}`);
 }
 
+// "ลบ" แบบไม่ระบุอะไรเพิ่ม หลังรวมโหมด — ลบอันที่บันทึกล่าสุดจริง ๆ ไม่ว่าจะเป็นอาหารหรือออกกำลังกาย
+// (ระบุหมายเลข/reply/แท็กชื่อคนอื่น ยังใช้ deleteWorkout เดิมที่เจาะจงได้กว่า)
+async function deleteLastEntry(env, event, user, chatId) {
+  const today = bkkToday();
+  const [lastMeal, lastWorkout] = await Promise.all([
+    env.DB.prepare(
+      "SELECT id, name, kcal, created_at FROM meals WHERE line_user_id = ? AND eaten_date = ? ORDER BY id DESC LIMIT 1"
+    ).bind(user.line_user_id, today).first(),
+    env.DB.prepare(
+      "SELECT id, activity, created_at FROM workouts WHERE chat_id = ? AND line_user_id = ? AND logged_date = ? ORDER BY id DESC LIMIT 1"
+    ).bind(chatId, user.line_user_id, today).first(),
+  ]);
+
+  if (!lastMeal && !lastWorkout) {
+    return lineReply(env, event.replyToken, `วันนี้ ${user.display_name} ยังไม่มีรายการให้ลบครับ`);
+  }
+  // มีแค่อย่างเดียวก็ลบอันนั้น มีทั้งคู่ก็ลบอันที่บันทึกล่าสุด (เทียบเวลาที่บันทึกจริง)
+  const deleteMeal = !lastWorkout || (lastMeal && lastMeal.created_at >= lastWorkout.created_at);
+  if (deleteMeal) {
+    await env.DB.prepare("DELETE FROM meals WHERE id = ?").bind(lastMeal.id).run();
+    const totals = await getDayTotals(env, user.line_user_id, today);
+    return lineReply(env, event.replyToken,
+      `ลบ "${lastMeal.name}" (${fmtNum(lastMeal.kcal)} kcal) แล้วครับ 🗑️\n${statusLine(user, totals)}`);
+  }
+  return removeWorkoutRow(env, event, chatId, lastWorkout);
+}
+
 async function clearToday(env, event, user) {
   const today = bkkToday();
   const row = await env.DB.prepare(
@@ -780,9 +925,9 @@ async function logWeight(env, event, user, weight) {
 
 // ---------------------------------------------------------------- summaries
 
-async function replyTodaySummary(env, event, chatId) {
+async function foodSummaryText(env, chatId) {
   const users = await usersInChat(env, chatId);
-  if (!users.length) return lineReply(env, event.replyToken, "ยังไม่มีใครบันทึกอะไรเลยครับ");
+  if (!users.length) return null;
 
   const today = bkkToday();
   const blocks = [];
@@ -796,7 +941,23 @@ async function replyTodaySummary(env, event, chatId) {
       : "  (ยังไม่มีรายการ)";
     blocks.push(`${statusLine(u, totals)}\nคาร์บ ${Math.round(totals.carb_g)}g / ไขมัน ${Math.round(totals.fat_g)}g\n${mealLines}`);
   }
-  return lineReply(env, event.replyToken, `สรุปวันนี้ 📊 (${today})\n\n${blocks.join("\n\n")}`);
+  return `สรุปวันนี้ 📊 (${today})\n\n${blocks.join("\n\n")}`;
+}
+
+// "สรุป"/"วันนี้" หลังรวมโหมด — เดิมคนละความหมายกัน (ยอดอาหาร vs ใครยังไม่ออกกำลังกาย)
+// เจ้าของเลือกให้รวมเป็นข้อความเดียว แทนที่จะต้องแยกคำสั่งกันชน
+async function replyCombinedSummary(env, event, chatId) {
+  const food = await foodSummaryText(env, chatId);
+  const { done, missing } = await getTodayStatus(env, chatId);
+  const hasWorkoutData = done.length || missing.length;
+
+  if (!food && !hasWorkoutData) {
+    return lineReply(env, event.replyToken, "ยังไม่มีใครบันทึกอะไรเลยครับ");
+  }
+  const parts = [];
+  if (food) parts.push(food);
+  if (hasWorkoutData) parts.push(todayStatusText(done, missing));
+  return lineReply(env, event.replyToken, parts.join("\n\n———\n\n"));
 }
 
 async function replyWeekSummary(env, event, chatId) {
@@ -1236,10 +1397,11 @@ async function syncWearableCheckins(env, { lineUserId } = {}) {
 
   let added = 0;
   for (const link of links) {
-    // เฉพาะกลุ่มที่เจ้าตัวเปิดแชร์นาฬิกาไว้ — เลิกแชร์แล้วต้องหยุดเช็คอินให้ด้วย
+    // เฉพาะห้องที่เจ้าตัวเปิดแชร์นาฬิกาไว้ "และ" เป็นสมาชิกชาเลนจ์อยู่ — เลิกแชร์แล้วต้องหยุดเช็คอินให้ด้วย
+    // เดิมกรองด้วย chat_targets.mode = 'challenge' เพิ่ม แต่หลังรวมสองโหมดเป็นทางเดียวแล้ว
+    // ห้องไหนก็ซิงก์ได้ ไม่ต้องสนใจคอลัมน์ mode อีกต่อไป (ยังเหลือไว้ในสคีมาเฉย ๆ ไม่ได้ใช้แยกพฤติกรรมแล้ว)
     const chats = (await env.DB.prepare(
       `SELECT m.chat_id FROM challenge_members m
-         JOIN chat_targets t ON t.id = m.chat_id AND t.mode = 'challenge'
          JOIN device_shares s ON s.chat_id = m.chat_id AND s.line_user_id = m.line_user_id
         WHERE m.line_user_id = ? AND m.active = 1`
     ).bind(link.line_user_id).all()).results;
@@ -1300,8 +1462,7 @@ async function syncWearableCheckins(env, { lineUserId } = {}) {
 }
 
 // สั่งซิงก์เองได้ ไม่ต้องรอ cron — ไว้ทดสอบและไว้ใช้ตอนเพิ่งออกกำลังกายเสร็จ
-// รายการที่ซิงก์ได้จะไปลงเฉพาะ "กลุ่มชาเลนจ์" ที่คนคนนั้นเป็นสมาชิก
-// ถ้าสั่งจากกลุ่มแคลอรี่ อย่าบอกให้พิมพ์ "วันนี้" ที่นี่ — เป็นคำสั่งของอีกโหมด รายการก็ไม่ได้อยู่ที่นี่
+// รายการที่ซิงก์ได้จะไปลงทุกห้องที่คนคนนั้นเป็นสมาชิกชาเลนจ์ + เปิดแชร์นาฬิกาไว้ (ดู syncWearableCheckins)
 // เฉพาะของคนที่พิมพ์เท่านั้น (ไม่ใช่กวาดซิงก์ทุกคนแบบ cron) + กันกดรัว ๆ ด้วยคูลดาวน์สั้น ๆ
 const SYNC_COOLDOWN_SEC = 30;
 async function replySync(env, event, chatId, userId) {
@@ -1323,13 +1484,9 @@ async function replySync(env, event, chatId, userId) {
     return lineReply(env, event.replyToken,
       "ซิงก์แล้วครับ ยังไม่มีรายการใหม่จากนาฬิกา ⌚\n(ลองซิงก์แอปนาฬิกาในมือถือก่อน แล้วสั่งใหม่อีกที)");
   }
-  const inChallenge = (await getChatMode(env, chatId)) === "challenge";
-  return lineReply(env, event.replyToken, [
-    `ซิงก์จากนาฬิกาแล้ว เช็คอินเพิ่มให้ ${added} รายการ ⌚`,
-    inChallenge
-      ? 'พิมพ์ "วันนี้" เพื่อดูผล'
-      : 'รายการไปลงในกลุ่มชาเลนจ์ของคุณ — พิมพ์ "วันนี้" ในกลุ่มนั้นเพื่อดูผล',
-  ].join("\n"));
+  // รวมสองโหมดเป็นทางเดียวแล้ว ห้องไหนที่เป็นสมาชิกชาเลนจ์อยู่ก็ดูผลได้ด้วย "วันนี้"/"สรุป"
+  return lineReply(env, event.replyToken,
+    `ซิงก์จากนาฬิกาแล้ว เช็คอินเพิ่มให้ ${added} รายการ ⌚\nพิมพ์ "วันนี้" หรือ "สรุป" เพื่อดูผล`);
 }
 
 // ---------------------------------------------------------------- OAuth เชื่อมนาฬิกา
@@ -1861,18 +2018,24 @@ async function handleApi(url, request, env) {
     const weekStart = bkkDateOffset(-6);
 
     // มีโทเคน = เห็นแค่กลุ่มตัวเอง · ไม่มีโทเคนแต่มีรหัสรวม = เจ้าของ เห็นทุกกลุ่ม
+    // เลือกจาก "มีสมาชิกชาเลนจ์อยู่จริง" แทนคอลัมน์ mode — หลังรวมสองโหมดเป็นทางเดียว ห้องแคลอรี่เดิม
+    // (เช่น MCL FOOD) ก็เช็คอินออกกำลังกายได้แล้ว ควรโผล่ในหน้านี้ด้วยถ้ามีข้อมูลจริง
     let chats;
     if (groupToken) {
       const chatId = await chatIdForToken(env, groupToken);
       chats = chatId
         ? (await env.DB.prepare(
-            `SELECT id, type FROM chat_targets WHERE id = ? AND mode = 'challenge'`
+            `SELECT DISTINCT t.id, t.type FROM chat_targets t
+               JOIN challenge_members m ON m.chat_id = t.id
+              WHERE t.id = ?`
           ).bind(chatId).all()).results
         : [];
       if (!chats.length) return jsonResponse({ error: "unauthorized" }, 401);
     } else {
       chats = (await env.DB.prepare(
-        `SELECT id, type FROM chat_targets WHERE mode = 'challenge' ORDER BY created_at`
+        `SELECT DISTINCT t.id, t.type FROM chat_targets t
+           JOIN challenge_members m ON m.chat_id = t.id
+          ORDER BY t.created_at`
       ).all()).results;
     }
 
@@ -2104,8 +2267,9 @@ function bytesToBase64(bytes) {
   return btoa(bin);
 }
 
-// ================================================================ โหมดชาเลนจ์ออกกำลังกาย
-// กลุ่มที่ตั้ง mode='challenge' จะไม่นับแคล แต่คอยเช็คว่าใครออกกำลังกายวันนี้แล้วบ้าง
+// ================================================================ ส่วนออกกำลังกาย (เดิมคือโหมดชาเลนจ์)
+// หลังรวมสองโหมดเป็นทางเดียว (handleUnifiedText/handleUnifiedImage) ฟังก์ชันกลุ่มนี้ทำงานได้ทุกห้อง
+// ไม่ได้ผูกกับคอลัมน์ chat_targets.mode อีกต่อไป (คอลัมน์ยังอยู่ในสคีมาเฉย ๆ ใช้แค่ฝั่งสรุปการนอน)
 
 const WORKOUT_SCHEMA = {
   type: "OBJECT",
@@ -2170,83 +2334,6 @@ async function geminiWorkout(env, parts) {
 async function getChatMode(env, chatId) {
   const row = await env.DB.prepare("SELECT mode FROM chat_targets WHERE id = ?").bind(chatId).first();
   return row?.mode || "calorie";
-}
-
-async function handleChallengeText(env, event, chatId, userId, text) {
-  if (/^(เข้าร่วม|สมัคร|join)$/i.test(text)) return joinChallenge(env, event, chatId, userId);
-  if (/^(ออกจากชาเลนจ์|ขอออก|leave)$/i.test(text)) return leaveChallenge(env, event, chatId, userId);
-  if (/^(ใครยังไม่ออก|ใครยังไม่|เช็คชื่อ|วันนี้)$/.test(text)) return replyChallengeToday(env, event, chatId);
-  if (/^(เตือน|ทวง|แท็ก)$/.test(text)) return replyNudge(env, event, chatId);
-  if (/^(สมาชิก|รายชื่อ|ใครอยู่บ้าง)$/.test(text)) return replyMembers(env, event, chatId);
-  if (/^(เว็บ|ลิงก์|ลิงค์|ลิ้งค์|link|dashboard)$/i.test(text)) return replyDashboardLink(env, event, chatId);
-  if (/^(ลิงก์ใหม่|ลิงค์ใหม่|เปลี่ยนลิงก์|เปลี่ยนลิงค์)$/.test(text)) return replyDashboardLink(env, event, chatId, true);
-  if (/^(ย้ายกลับ|เลิกย้าย|ยกเลิกการย้าย|undo)$/i.test(text)) return replyUndoMove(env, event, chatId);
-
-  const mentioneesForDelete = event.message?.mention?.mentionees || [];
-  const delMatch = stripMentions(text, mentioneesForDelete).match(/^(?:ลบ|ลบล่าสุด|ยกเลิก)\s*(\d+)?$/);
-  if (delMatch) {
-    return deleteWorkout(env, event, chatId, userId, {
-      index: delMatch[1] ? parseInt(delMatch[1], 10) : null,
-      quotedMessageId: event.message?.quotedMessageId || event.message?.quotedMessage?.id || null,
-      mentionedIds: mentioneesForDelete.map((m) => m.userId).filter(Boolean),
-    });
-  }
-
-  // คำว่า "ออกกำลังกาย" เฉย ๆ กำกวมเกินไป (เป็นคำสั่งเปิดโหมดด้วย) — ไม่นับเป็นการเช็คอิน
-  // และไม่สมัครสมาชิกให้ เพื่อไม่ให้คนพิมพ์ผ่าน ๆ ถูกดึงเข้าชาเลนจ์โดยไม่ตั้งใจ
-  if (isVagueWorkoutWord(text)) {
-    return lineReply(env, event.replyToken,
-      "บอกด้วยว่าทำอะไรมาครับ 💪 คำว่า \"ออกกำลังกาย\" เฉย ๆ ยังเช็คอินไม่ได้\n\n" +
-      "ส่งรูปหน้าจอนาฬิกา/แอป หรือพิมพ์ให้มีจำนวน เช่น\n" +
-      "  \"วิ่ง 5 กม.\"  \"เล่นเวท 1 ชม.\"  \"วิดพื้น 50 ครั้ง\"\n\n" +
-      "ยังไม่ได้สมัคร? พิมพ์ \"เข้าร่วม\"");
-  }
-  if (/^(อันดับ|ตาราง|สรุป|leaderboard)$/i.test(text)) return replyLeaderboard(env, event, chatId);
-  if (/^(คำสั่ง|ช่วยเหลือ|help)$/i.test(text)) return lineReply(env, event.replyToken, challengeHelpText());
-  if (/^โหมดแคล(อรี่)?$/.test(text)) {
-    await env.DB.prepare("UPDATE chat_targets SET mode = 'calorie' WHERE id = ?").bind(chatId).run();
-    return lineReply(env, event.replyToken, "สลับกลับเป็นโหมดนับแคลอรี่แล้วครับ 🍚");
-  }
-  // บอกว่าเป็นของเมื่อวาน — ถ้าไม่มีรายละเอียดอื่น ถือว่าขอย้ายรายการล่าสุดย้อนหลัง
-  // ถ้ามีรายละเอียดด้วย (เช่น "เมื่อวานวิ่ง 5 กม.") ให้บันทึกใหม่ลงวันเมื่อวานเลย
-  const mentionees = event.message?.mention?.mentionees || [];
-  const bare = stripMentions(text, mentionees);
-  const back = parseBackdate(bare);
-  if (isBackdateOnly(bare)) {
-    return moveLastWorkoutBack(env, event, chatId, userId, {
-      days: back.days,
-      quotedMessageId: event.message?.quotedMessageId || event.message?.quotedMessage?.id || null,
-      mentionedIds: mentionees.map((m) => m.userId).filter(Boolean),
-    });
-  }
-  const dateOverride = back.days && looksLikeWorkout(back.rest) ? bkkDateOffset(-back.days) : null;
-
-  const botId = await getBotUserId(env);
-  const someoneElse = mentionees.map((m) => m.userId).find((u) => u && u !== botId && u !== userId);
-
-  // ถามว่าเช็คอินอะไรไว้ ต้องมาก่อนทางบันทึกทุกทาง ไม่งั้นคำถามจะถูกอ่านเป็นการรายงาน
-  if (isHistoryQuestion(bare)) {
-    return replyWorkoutHistory(env, event, chatId, someoneElse || userId, back.days, userId);
-  }
-
-  // แท็กชื่อเพื่อนพร้อมเล่าว่าเขาออกอะไรมา = บันทึกแทนให้ (เพื่อนขี้เกียจพิมพ์เองก็ยังนับได้)
-  const onBehalf = someoneElse;
-  if (onBehalf && back.rest.length <= 120 && !isVagueWorkoutWord(back.rest) && looksLikeWorkout(back.rest)) {
-    return logForMember(env, event, chatId, userId, onBehalf, back.rest, dateOverride);
-  }
-
-  // ถูกแท็กชื่อบอทตรง ๆ ต้องตอบเสมอ (เงียบใส่คนที่เรียกหาดูเหมือนเมิน)
-  if (botId && mentionees.some((m) => m.userId === botId)) {
-    return replyWhenTagged(env, event, chatId, userId, stripMentions(text, mentionees));
-  }
-
-  // เก็บข้อความนี้ไว้ชั่วคราว เผื่อพิมพ์รายละเอียดแยกเป็นหลายท่อนแล้วมาแท็กบอทปิดท้าย
-  await rememberScratch(env, chatId, userId, bare);
-
-  // กลุ่มใหญ่คุยกันเยอะ — กรองด้วยคำก่อน ไม่งั้นเปลืองโควตา Gemini และตอบมั่ว
-  if (text.length > 120 || !looksLikeWorkout(text)) return;
-
-  return logWorkoutFromText(env, event, chatId, userId, text, dateOverride);
 }
 
 // ตอบว่าวันนั้นเช็คอินอะไรไว้บ้าง — อ่านอย่างเดียว ไม่แตะข้อมูลใคร
@@ -2410,25 +2497,6 @@ function looksLikeWorkout(text) {
   return WORKOUT_HINTS.test(text);
 }
 
-async function handleChallengeImage(env, event, chatId, userId) {
-  const b64AndMime = await fetchLineImage(env, event.message.id);
-  const result = await geminiWorkout(env, [
-    { inline_data: { mime_type: b64AndMime.mime, data: b64AndMime.b64 } },
-    { text: WORKOUT_IMAGE_PROMPT },
-  ]);
-  if (result?.__quota) return lineReply(env, event.replyToken, quotaText());
-  if (!result?.is_workout) return; // รูปอื่นในกลุ่ม → เงียบไว้ ไม่รบกวน
-
-  // รูปบรรยากาศ (ยิม รองเท้า เซลฟี่) ไม่นับเป็นหลักฐาน — ต้องมีหน้าจอที่อ่านตัวเลขได้
-  // ถ้าอ่านเวลาหรือแคลอรี่ออกมาได้แล้ว ก็แปลว่าเห็นตัวเลขจริง ให้ผ่านเลยไม่ต้องรอ flag
-  const readable = result.has_screen_data || result.duration_min > 0 || result.kcal > 0;
-  if (!readable) {
-    const name = await fetchDisplayName(env, event.source);
-    const seen = result.activity ? `\n\n(ผมเห็นว่าเป็นรูปเกี่ยวกับ "${String(result.activity).slice(0, 30)}" แต่อ่านตัวเลขไม่ออก)` : "";
-    return lineReply(env, event.replyToken, J.pick(J.NEED_PROOF)(name) + seen);
-  }
-  return saveWorkoutAndReply(env, event, chatId, userId, result, "image");
-}
 
 async function saveWorkoutAndReply(env, event, chatId, userId, result, source, dateOverride = null, loggedBy = null) {
   const day = dateOverride || bkkToday();
@@ -2850,25 +2918,34 @@ function challengeWelcomeText() {
 }
 
 // มีคนแท็กบอท — ถ้า reply มาที่รูปด้วย ให้ลองอ่านรูปนั้นให้ ไม่งั้นบอกวิธีใช้
-async function replyWhenTagged(env, event, chatId, userId, restText) {
+// รวม replyWhenTagged (ออกกำลังกาย) เดิมเข้ากับทางอาหาร — ถูกแท็กต้องตอบเสมอ ไม่ว่าจะเป็นเรื่องไหน
+async function replyWhenTaggedUnified(env, event, chatId, userId, user, restText) {
   const quotedId = event.message?.quotedMessageId || event.message?.quotedMessage?.id || null;
 
   if (quotedId) {
     const img = await fetchLineImage(env, quotedId).catch(() => null);
     if (img) {
-      const result = await geminiWorkout(env, [
+      const workout = await geminiWorkout(env, [
         { inline_data: { mime_type: img.mime, data: img.b64 } },
         { text: WORKOUT_IMAGE_PROMPT },
       ]);
-      if (result?.__quota) return lineReply(env, event.replyToken, quotaText());
-      if (result?.is_workout && (result.has_screen_data || result.duration_min > 0 || result.kcal > 0)) {
-        return saveWorkoutAndReply(env, event, chatId, userId, result, "image");
+      if (workout?.__quota) return lineReply(env, event.replyToken, quotaText());
+      if (workout?.is_workout && (workout.has_screen_data || workout.duration_min > 0 || workout.kcal > 0)) {
+        return saveWorkoutAndReply(env, event, chatId, userId, workout, "image");
       }
-      const seen = result?.activity ? `"${String(result.activity).slice(0, 30)}"` : "รูปนี้";
+      const food = await geminiEstimate(env, [
+        { inline_data: { mime_type: img.mime, data: img.b64 } },
+        { text: foodPromptForImage() },
+      ]);
+      if (food?.__quota) return lineReply(env, event.replyToken, quotaText());
+      if (food?.is_food && food.items?.length) {
+        return saveMealsAndReply(env, event, user, food, "image");
+      }
+      const seen = workout?.activity ? `"${String(workout.activity).slice(0, 30)}"` : "รูปนี้";
       return lineReply(env, event.replyToken,
-        `อ่านแล้วครับ 👀 ${seen} ยังเช็คอินไม่ได้นะ\n\n` +
-        `ต้องเป็นหน้าจอสรุปผลออกกำลังกายที่มีตัวเลข (เวลา/ระยะทาง/หัวใจ)\n` +
-        `ข้อมูลการนอน อาหาร หรือรูปบรรยากาศ ยังไม่นับครับ`);
+        `อ่านแล้วครับ 👀 ${seen} ยังไม่แน่ใจว่าเป็นอาหารหรือการออกกำลังกายนะ\n\n` +
+        `ถ้าเป็นออกกำลังกาย ต้องเป็นหน้าจอสรุปผลที่มีตัวเลข (เวลา/ระยะทาง/หัวใจ)\n` +
+        `ถ้าเป็นอาหาร ลองพิมพ์ชื่อเมนูบอกผมแทนได้นะ`);
     }
   }
 
@@ -2876,13 +2953,18 @@ async function replyWhenTagged(env, event, chatId, userId, restText) {
     return replyWorkoutHistory(env, event, chatId, userId, parseBackdate(restText).days, userId);
   }
 
-  // แท็กมาพร้อมเล่าว่าออกอะไร — บันทึกให้เลย ไม่ต้องให้พิมพ์ใหม่
+  // แท็กมาพร้อมเล่าว่าออกกำลังกายอะไร — บันทึกให้เลย ไม่ต้องให้พิมพ์ใหม่
   // ("@Yes Cal เมื่อวานเดิน 5 km + ไดร์ฟกอล์ฟ 700 แคล" ต้องจบที่เช็คอิน ไม่ใช่ตอบงง)
-  const tryLogTagged = async (candidate) => {
+  // true เมื่อข้อความมีสัญญาณว่าเป็นเรื่องออกกำลังกาย (คำที่เกี่ยว/มีเลข) แล้วให้ Gemini เช็คจริง
+  // แต่ AI ฟันธงว่าไม่ใช่ — เอาไว้กันตอนลงท้ายไม่ให้เผลอไปตอบ "ยังไม่มีรายการให้แก้" กับข้อความ
+  // คุยเล่นที่บังเอิญมีตัวเลขติดมา (เช่น "เก่งมากวันนี้ 55 ขำ ๆ") ซึ่งไม่ใช่การแก้ไขมื้ออาหารเลย
+  let workoutRejectedByAI = false;
+  const tryLogWorkoutTagged = async (candidate) => {
     if (!candidate || candidate.length > 200 || isVagueWorkoutWord(candidate) ||
         !(looksLikeWorkout(candidate) || /\d/.test(candidate))) {
       return null;
     }
+    workoutRejectedByAI = true;
     if (isBackdateOnly(candidate)) {
       return moveLastWorkoutBack(env, event, chatId, userId, {
         days: parseBackdate(candidate).days,
@@ -2895,7 +2977,7 @@ async function replyWhenTagged(env, event, chatId, userId, restText) {
       env, event, chatId, userId, candidate, back.days ? bkkDateOffset(-back.days) : null, true);
   };
 
-  const direct = await tryLogTagged(restText);
+  const direct = await tryLogWorkoutTagged(restText);
   if (direct !== null) return direct;
 
   // ข้อความที่แท็กมาไม่พอจะเช็คอิน — ลองรวมกับข้อความก่อนหน้าที่คนนี้เพิ่งพิมพ์ในห้องนี้เข้าด้วยกัน
@@ -2904,8 +2986,20 @@ async function replyWhenTagged(env, event, chatId, userId, restText) {
   const buffered = await recentScratch(env, chatId, userId);
   if (buffered.length) {
     const combined = [...buffered, restText].filter(Boolean).join(" ").trim();
-    const viaBuffer = await tryLogTagged(combined);
+    const viaBuffer = await tryLogWorkoutTagged(combined);
     if (viaBuffer !== null) return viaBuffer;
+  }
+
+  // ไม่ใช่การออกกำลังกาย — ลองทางอาหาร: รายการใหม่ก่อน แล้วค่อยลองแก้มื้อเก่า
+  if (restText && restText.length <= 200) {
+    const food = await geminiEstimate(env, [{ text: foodPromptForText(restText) }]);
+    if (food?.__quota) return lineReply(env, event.replyToken, quotaText());
+    if (food?.is_food && food.items?.length) {
+      return saveMealsAndReply(env, event, user, food, "text");
+    }
+  }
+  if (restText && restText.length <= 80 && !workoutRejectedByAI) {
+    return tryCorrectRecentMeal(env, event, user, restText, true);
   }
 
   return lineReply(env, event.replyToken, [
@@ -2942,36 +3036,6 @@ async function replyNudge(env, event, chatId) {
   return lineReply(env, event.replyToken, nudge.text, nudge.mention);
 }
 
-function challengeHelpText() {
-  return [
-    "โหมดชาเลนจ์ออกกำลังกาย 💪",
-    "",
-    "⌚ เชื่อมนาฬิกา — ต่อ WHOOP/Fitbit แล้วบอทเช็คอินให้เอง ไม่ต้องส่งรูป",
-    "📸 ส่งรูป \"หน้าจอสรุปผล\" — นาฬิกา แอปวิ่ง หรือหน้าจอลู่วิ่งที่เห็นตัวเลข",
-    "   (รูปยิม รองเท้า เซลฟี่ ไม่นับนะ ต้องเห็นตัวเลข)",
-    "✍️ หรือพิมพ์บอก เช่น \"วิ่ง 5 กม.\" \"เล่นเวท 1 ชม.\"",
-    "",
-    "เข้าร่วม — สมัครเข้าชาเลนจ์ (พิมพ์กันคนละครั้ง)",
-    "วันนี้ — ดูว่าใครออกแล้ว ใครยังไม่ออก",
-    "สมาชิก — ดูรายชื่อคนที่เข้าร่วมทั้งหมด",
-    "เมื่อวานออกกำลังอะไร — ดูว่าวันนั้นเช็คอินอะไรไว้บ้าง (แท็กชื่อเพื่อนเพื่อถามของเขา)",
-    "ลบ — ลบรายการเช็คอินของตัวเอง (แท็กชื่อ/reply เพื่อลบของเพื่อน)",
-    "เมื่อวาน / วานซืน / 3 วันที่แล้ว — ย้ายรายการไปเป็นของวันนั้น",
-    "ย้ายกลับ — กู้คืนการย้ายวันที่ครั้งล่าสุด",
-    "@ชื่อเพื่อน + เล่าว่าเขาออกอะไร — บันทึกแทนเพื่อนได้ เช่น",
-    "   \"@Erk 2 วันที่แล้วเดิน 5 กม.\" (บอทจะบอกในกลุ่มว่าใครบันทึกให้)",
-    "   (แท็กชื่อเพื่อน หรือ reply ที่รูปเขา แล้วพิมพ์คำบอกวัน ก็แก้ให้เขาได้)",
-    "   บันทึกย้อนหลังพร้อมรายละเอียดเลยก็ได้ เช่น \"3 วันที่แล้ววิ่ง 5 กม.\"",
-    "เตือน — แท็กชื่อคนที่ยังไม่ออก (เด้งแจ้งเตือนถึงตัว)",
-    "อันดับ — ตารางคะแนน 7 วันล่าสุด",
-    "เว็บ — ลิงก์หน้าสถิติของกลุ่มนี้ (กลุ่มอื่นเปิดไม่ได้)",
-    "ซิงก์ — ดึงการออกกำลังกายจากนาฬิกามาเช็คอินให้ทันที",
-    "ลิงก์ใหม่ — เปลี่ยนลิงก์ ถ้าอันเก่าหลุดออกนอกกลุ่ม",
-    "ออกจากชาเลนจ์ — ถอนตัว",
-    "",
-    "ทุกวัน 22:00 บอทจะเตือนคนที่ยังไม่ออกให้เองครับ ⏰",
-  ].join("\n");
-}
 
 // สร้างข้อความเตือนแบบ @แท็กชื่อ (LINE จะเด้งแจ้งเตือนถึงคนนั้นโดยตรง)
 // แท็กต้องอยู่ต้นข้อความ เพราะ index ที่ส่งให้ LINE นับจากตัวอักษรตัวแรก
@@ -2990,11 +3054,15 @@ function buildNudge(done, missing) {
   return { text, mention: { mentionees } };
 }
 
-// cron 22:00 ไทย — เตือนคนที่ยังไม่ออกกำลังกาย
-async function pushChallengeReminder(env) {
-  const groups = (await env.DB.prepare(
-    "SELECT id FROM chat_targets WHERE mode = 'challenge'"
-  ).all()).results;
+// เตือนคนที่ยังไม่ออกกำลังกาย — ใช้ทั้ง cron 22:00 (ห้องชาเลนจ์อื่น ๆ) และ 20:00 (MCL FOOD โดยเฉพาะ)
+// เลือกจาก "มีสมาชิกชาเลนจ์อยู่จริง" แทนคอลัมน์ mode (ดูเหตุผลที่ /api/challenge)
+// onlyChatIds/excludeChatIds ใช้แยกเวลาทวงของ MCL FOOD ออกจากกลุ่มอื่นหลังรวมสองโหมดเป็นทางเดียว
+async function pushChallengeReminder(env, { onlyChatIds = null, excludeChatIds = [] } = {}) {
+  const groups = onlyChatIds
+    ? onlyChatIds.map((id) => ({ id }))
+    : (await env.DB.prepare(
+        `SELECT DISTINCT chat_id AS id FROM challenge_members`
+      ).all()).results.filter((g) => !excludeChatIds.includes(g.id));
 
   for (const g of groups) {
     const { done, missing } = await getTodayStatus(env, g.id);
