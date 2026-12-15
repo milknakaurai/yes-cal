@@ -3080,12 +3080,39 @@ async function pushChallengeReminder(env) {
   }
 }
 
-// เตือนเบา ๆ ให้ออกกำลังกาย ตอน 20:00 เฉพาะ MCL FOOD — ไม่แท็กชื่อ ไม่มีลิสต์คนที่ยังไม่ออก
+// คนในห้องนี้ที่ตั้งเป้าโปรตีนไว้แล้ว แต่วันนี้ยังกินไม่ถึง — ใช้เตือนตอน 20:00 (MCL FOOD เท่านั้น)
+// ไม่ใช้ usersInChat ตรง ๆ เพราะ proteinTarget ต้องใช้ทั้ง target_protein_g และ weight_kg/goal_type
+async function proteinShortfallList(env, chatId) {
+  const users = await usersInChat(env, chatId);
+  const today = bkkToday();
+  const out = [];
+  for (const u of users) {
+    const target = proteinTarget(u);
+    if (!target) continue;
+    const totals = await getDayTotals(env, u.line_user_id, today);
+    const eaten = Math.round(totals.protein_g || 0);
+    if (eaten < target) out.push({ display_name: u.display_name, eaten, target });
+  }
+  return out;
+}
+
+// เตือนเบา ๆ ตอน 20:00 เฉพาะ MCL FOOD — ไม่แท็กชื่อ ไม่มีลิสต์คนที่ยังไม่ออก
 // (เจ้าของขอแยกเป็น "เตือน" ก่อน แล้วค่อย "ทวง" จริงจังตอน 22:00 พร้อมกับกลุ่มอื่น)
-// ข้ามถ้าทุกคนออกกำลังกายครบแล้ว กันแจ้งเตือนไปกวนคนที่ทำเสร็จแล้ว
+// รวมเตือนโปรตีนที่ยังกินไม่ถึงเป้าไว้ในพุชเดียวกันนี้เลย (เจ้าของขอ "กินโปรตีนให้ถึงต่อวัน")
+// — ไม่เพิ่มพุชใหม่แยกต่างหาก เพราะฝั่งแคลอรี่ตั้งใจไม่ push กันเปลืองโควตา ใช้ช่องที่มีอยู่แล้วแทน
+// ข้ามทั้งหมดถ้าออกกำลังกายครบแล้วและไม่มีใครขาดโปรตีน กันแจ้งเตือนไปกวนคนที่ทำครบแล้ว
 async function pushWorkoutRemindEarly(env, chatId) {
   const { missing } = await getTodayStatus(env, chatId);
-  if (!missing.length) return;
-  await linePush(env, chatId, J.pick(J.REMIND_EARLY)(hoursLeftToday()))
+  const proteinShort = await proteinShortfallList(env, chatId);
+  if (!missing.length && !proteinShort.length) return;
+
+  const lines = [];
+  if (missing.length) lines.push(J.pick(J.REMIND_EARLY)(hoursLeftToday()));
+  if (proteinShort.length) {
+    lines.push(proteinShort
+      .map((p) => `🥩 ${p.display_name} วันนี้กินโปรตีนไป ${p.eaten}/${p.target} g — ขาดอีก ${p.target - p.eaten} g`)
+      .join("\n"));
+  }
+  await linePush(env, chatId, lines.join("\n\n"))
     .catch((e) => console.error("workout remind push fail", e.message));
 }

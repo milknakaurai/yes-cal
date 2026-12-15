@@ -1356,6 +1356,54 @@ console.log('\n--- แชร์นาฬิกาเป็นรายห้อ�
   check('บอกว่าใครกดลิงก์แล้วยังไม่สำเร็จ', withPending.join('\n').includes('ป้า'));
 }
 
+// ---- เตือนโปรตีนตอน 20:00 (เฉพาะ MCL FOOD) ----
+// เจ้าของขอ "กินโปรตีนให้ถึงต่อวัน" — รวมเตือนไว้ในพุช 20:00 เดิมที่มีอยู่แล้ว ไม่เพิ่มพุชใหม่แยกต่างหาก
+console.log('\n--- เตือนโปรตีนตอน 20:00 ---');
+{
+  const MCL_FOOD = 'Ca72ed7ba5b092092c6b0c1529e3a53cb';
+  const today = new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 10);
+
+  CURRENT_NAME = 'Milk';
+  await send(textEventIn(MCL_FOOD, 'U_MCL2', 'สวัสดี')); // สร้างแถว chat_people ให้ usersInChat เจอ
+  db.prepare(`INSERT OR REPLACE INTO users (line_user_id, display_name, target_kcal, target_protein_g)
+              VALUES ('U_MCL2','Milk',2600,140)`).run();
+  db.prepare(`DELETE FROM meals WHERE line_user_id='U_MCL2' AND eaten_date=?`).run(today);
+  db.prepare(`INSERT INTO meals (line_user_id, name, kcal, protein_g, carb_g, fat_g, source, eaten_date)
+              VALUES ('U_MCL2','ไข่ต้ม',150,20,1,10,'text',?)`).run(today);
+  db.prepare(`DELETE FROM challenge_members WHERE chat_id=?`).run(MCL_FOOD); // ยังไม่มีใครติดตามออกกำลังกาย
+
+  replies.length = 0;
+  await worker.scheduled({ cron: '0 13 * * *' }, env, ctx);
+  await settle();
+  show('พุช 20:00 ตอนโปรตีนยังไม่ถึงเป้า (ไม่มีใครต้องทวงออกกำลังกาย)', replies.map((m) => m.text));
+  check('ยังส่งพุชแม้ไม่มีใครต้องทวงออกกำลังกาย', replies.length === 1);
+  check('บอกชื่อและจำนวนโปรตีนที่ขาด', replies[0]?.text.includes('Milk') && replies[0].text.includes('ขาดอีก 120 g'));
+
+  // กินครบเป้าแล้ว + ไม่มีใครต้องทวงออกกำลังกาย → ไม่ต้องส่งพุชเลย
+  db.prepare(`INSERT INTO meals (line_user_id, name, kcal, protein_g, carb_g, fat_g, source, eaten_date)
+              VALUES ('U_MCL2','อกไก่',300,120,0,5,'text',?)`).run(today);
+  replies.length = 0;
+  await worker.scheduled({ cron: '0 13 * * *' }, env, ctx);
+  await settle();
+  check('กินโปรตีนครบแล้วและไม่มีใครต้องทวงออกกำลังกาย → ไม่ส่งพุชเลย', replies.length === 0);
+
+  // ผสมกัน: มีคนต้องทวงออกกำลังกาย + มีคนขาดโปรตีน → รวมอยู่ในพุชเดียวกัน
+  db.prepare(`DELETE FROM meals WHERE line_user_id='U_MCL2' AND eaten_date=?`).run(today);
+  db.prepare(`INSERT INTO meals (line_user_id, name, kcal, protein_g, carb_g, fat_g, source, eaten_date)
+              VALUES ('U_MCL2','ไข่ต้ม',150,20,1,10,'text',?)`).run(today);
+  db.prepare(`INSERT OR REPLACE INTO challenge_members (chat_id, line_user_id, display_name, active)
+              VALUES (?, 'U_MCL2', 'Milk', 1)`).run(MCL_FOOD);
+  replies.length = 0;
+  await worker.scheduled({ cron: '0 13 * * *' }, env, ctx);
+  await settle();
+  show('พุช 20:00 ตอนมีทั้งคนต้องทวงออกกำลังกายและขาดโปรตีน', replies.map((m) => m.text));
+  check('รวมเตือนออกกำลังกายกับโปรตีนในพุชเดียวกัน',
+    replies.length === 1 && /ขาดอีก 120 g/.test(replies[0].text));
+
+  db.prepare(`DELETE FROM challenge_members WHERE chat_id=?`).run(MCL_FOOD);
+  db.prepare(`DELETE FROM meals WHERE line_user_id='U_MCL2'`).run();
+}
+
 console.log('\n--- หน้าเว็บสาธารณะ ---');
 for (const [path, file] of [['/workout', 'workout.html'], ['/calories', 'calories.html'], ['/connect', 'connect.html'],
                             ['/privacy', 'privacy.html'], ['/terms', 'terms.html']]) {
