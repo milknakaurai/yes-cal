@@ -68,10 +68,11 @@ export default {
     // แยกตาม cron ให้ชัด — เดิมใช้ ternary แล้ว cron ใหม่ทุกตัวจะไปโผล่เป็นการทวงกลุ่ม
     const JOBS = {
       "0 14 * * *": pushNightlySummary,      // 21:00 ไทย — สรุปแคลอรี่ (ปิดอยู่)
-      // 20:00 ไทย — ทวง MCL FOOD โดยเฉพาะ (เจ้าของขอเวลาต่างจากกลุ่มชาเลนจ์อื่นหลังรวมสองโหมด)
-      "0 13 * * *": (e) => pushChallengeReminder(e, { onlyChatIds: [MCL_FOOD_CHAT_ID] }),
-      // 22:00 ไทย — ทวงห้องชาเลนจ์อื่น ๆ ทั้งหมด ยกเว้น MCL FOOD (มีเวลาเป็นของตัวเองแล้วด้านบน)
-      "0 15 * * *": (e) => pushChallengeReminder(e, { excludeChatIds: [MCL_FOOD_CHAT_ID] }),
+      // 20:00 ไทย — เตือนเบา ๆ ให้ออกกำลังกาย เฉพาะ MCL FOOD (ไม่แท็กชื่อ ไม่มีลิสต์คนที่ยังไม่ออก)
+      // ก่อนถึงเวลาทวงจริงจัง (มีแท็กชื่อ) ตอน 22:00 ที่ทุกกลุ่มรวมถึง MCL FOOD ได้เหมือนกันหมด
+      "0 13 * * *": (e) => pushWorkoutRemindEarly(e, MCL_FOOD_CHAT_ID),
+      // 22:00 ไทย — ทวงทุกห้องชาเลนจ์เหมือนเดิม (รวม MCL FOOD ด้วย ไม่แยกเวลาแล้ว)
+      "0 15 * * *": pushChallengeReminder,
       "0 */3 * * *": syncWearableCheckins,   // ทุก 3 ชม. — ดึงการออกกำลังกายจากนาฬิกา
     };
     const job = JOBS[event.cron] || syncWearableCheckins;
@@ -3054,15 +3055,12 @@ function buildNudge(done, missing) {
   return { text, mention: { mentionees } };
 }
 
-// เตือนคนที่ยังไม่ออกกำลังกาย — ใช้ทั้ง cron 22:00 (ห้องชาเลนจ์อื่น ๆ) และ 20:00 (MCL FOOD โดยเฉพาะ)
+// เตือนคนที่ยังไม่ออกกำลังกาย — ทวงจริงจัง (แท็กชื่อ) ตอน 22:00 ทุกห้องชาเลนจ์ รวม MCL FOOD ด้วย
 // เลือกจาก "มีสมาชิกชาเลนจ์อยู่จริง" แทนคอลัมน์ mode (ดูเหตุผลที่ /api/challenge)
-// onlyChatIds/excludeChatIds ใช้แยกเวลาทวงของ MCL FOOD ออกจากกลุ่มอื่นหลังรวมสองโหมดเป็นทางเดียว
-async function pushChallengeReminder(env, { onlyChatIds = null, excludeChatIds = [] } = {}) {
-  const groups = onlyChatIds
-    ? onlyChatIds.map((id) => ({ id }))
-    : (await env.DB.prepare(
-        `SELECT DISTINCT chat_id AS id FROM challenge_members`
-      ).all()).results.filter((g) => !excludeChatIds.includes(g.id));
+async function pushChallengeReminder(env) {
+  const groups = (await env.DB.prepare(
+    `SELECT DISTINCT chat_id AS id FROM challenge_members`
+  ).all()).results;
 
   for (const g of groups) {
     const { done, missing } = await getTodayStatus(env, g.id);
@@ -3080,4 +3078,14 @@ async function pushChallengeReminder(env, { onlyChatIds = null, excludeChatIds =
       await linePush(env, g.id, todayStatusText(done, missing, true)).catch(() => {});
     });
   }
+}
+
+// เตือนเบา ๆ ให้ออกกำลังกาย ตอน 20:00 เฉพาะ MCL FOOD — ไม่แท็กชื่อ ไม่มีลิสต์คนที่ยังไม่ออก
+// (เจ้าของขอแยกเป็น "เตือน" ก่อน แล้วค่อย "ทวง" จริงจังตอน 22:00 พร้อมกับกลุ่มอื่น)
+// ข้ามถ้าทุกคนออกกำลังกายครบแล้ว กันแจ้งเตือนไปกวนคนที่ทำเสร็จแล้ว
+async function pushWorkoutRemindEarly(env, chatId) {
+  const { missing } = await getTodayStatus(env, chatId);
+  if (!missing.length) return;
+  await linePush(env, chatId, J.pick(J.REMIND_EARLY)(hoursLeftToday()))
+    .catch((e) => console.error("workout remind push fail", e.message));
 }
